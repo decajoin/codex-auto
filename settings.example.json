@@ -1,0 +1,38 @@
+{
+  "binary": "~/.codex-shared/packages/current/bin/codex",
+  "sqlite_home": "~/.codex-shared/sqlite",
+  "model": "gpt-6.1-sol",
+  "effort": "medium",
+  "min_remaining_percent": 5,
+  "refresh_priority_minutes": 60,
+  "busy_penalty": 20,
+  "query_timeout_seconds": 30,
+  "accounts": {
+    "acc1": {
+      "home": "~/.codex-accounts/acc1",
+      "weight": 1.0,
+      "label": "private",
+      "aliases": ["1", "personal"]
+    },
+    "acc2": {
+      "home": "~/.codex-accounts/acc2",
+      "weight": 1.0,
+      "label": "team1",
+      "aliases": ["2"]
+    },
+    "acc3": {
+      "home": "~/.codex-accounts/acc3",
+      "weight": 1.0,
+      "label": "team2",
+      "aliases": ["3"]
+    }
+  },
+  "schedule": {
+    "timezone": "Asia/Shanghai",
+    "slots": {
+      "acc1": ["07:00", "12:00", "17:00"],
+      "acc2": ["08:30", "13:30", "18:30"],
+      "acc3": ["10:00", "15:00"]
+    }
+  }
+}

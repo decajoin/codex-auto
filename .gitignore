@@ -1,0 +1,14 @@
+# Local config & runtime state (may contain local paths, fingerprints, session IDs)
+settings.json
+.state/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Editor / OS junk
+.DS_Store
+*.bak
+*.swp
+*.tmp
