@@ -7,7 +7,7 @@
 
 - **实时真实额度查询**：通过 `codex app-server --stdio` 并发拉取所有已配置账号的 5h / 周真实限额，不使用过期缓存。
 - **自动评分选号**：结合短周期与周剩余百分比、60 分钟内刷新优先分、自定义权重与运行任务惩罚自动选号。
-- **共享历史与跨账号交接**：通过共享 `sqlite_home` 统一管理所有账号的历史会话，内置 `fzf` 搜索选择器（支持 `Ctrl-S` 实时查额度、`Ctrl-R` 改名、`Ctrl-Y` 归档、`Ctrl-Z` 撤销）和 `switch` 跨账号无缝接管。
+- **共享历史与跨账号交接**：通过共享 `sqlite_home` 统一管理所有账号的历史会话，内置 `fzf` 搜索选择器（支持 `Enter` 自动选号、`Ctrl-A` 查额度选账号、`Ctrl-S` 实时查额度并直接选号恢复、`Ctrl-R` 改名、`Ctrl-Y` 归档、`Ctrl-Z` 撤销）和 `switch` 跨账号无缝接管。
 - **配置驱动的定时错峰窗口**：`codex-window-schedule` 按 `settings.json` 的时点自动预热空闲 5h 窗口，支持整点或 `HH:MM`（如 `"08:30"`），增删账号无需修改代码。
 - **全账号原子更新**：`codex-auto update` 自动识别共享或独立的 standalone 安装，从 GitHub Releases 下载并校验后原子切换，失败自动回滚。
 
@@ -158,7 +158,7 @@ codex-auto status --json                       # 机器可读 JSON 输出
 codex-auto                                     # 自动选择账号，启动交互界面
 codex-auto --account team1                     # 指定账号（支持账号 ID、label 或 alias）
 codex-auto --dry-run                           # 只展示选择与启动参数
-codex-auto resume                              # fzf 搜索恢复（Ctrl-S 状态 / Ctrl-R 改名 / Ctrl-Y 归档 / Ctrl-Z 撤销）
+codex-auto resume                              # fzf 搜索恢复（Enter 自动恢复 / Ctrl-A 查额度选账号 / Ctrl-S 状态与快速选号 / Ctrl-R 改名 / Ctrl-Y 归档 / Ctrl-Z 撤销）
 codex-auto resume <会话UUID>                    # 优先沿用原账号恢复
 codex-auto resume --last                       # 恢复当前目录最近的会话
 codex-auto switch <会话UUID>                    # 排除旧账号，选择其他可用账号交接

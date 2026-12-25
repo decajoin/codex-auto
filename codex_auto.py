@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -257,10 +258,10 @@ def choose(rows, cfg, active, preferred=None, exclude=None, forced=None):
         raise ValueError('没有可用账号；运行 codex-auto status 查看额度和刷新时间。')
     retained = next((r for r in candidates if r['account'] == preferred), None)
     selected = retained or max(candidates, key=lambda r: r['score'])
-    if retained:
-        reason = '原账号额度充足，保留会话归属'
-    elif forced:
+    if forced:
         reason = '手动指定账号，已确认额度可用'
+    elif retained:
+        reason = '原账号额度充足，保留会话归属'
     else:
         reason = f"综合评分 {selected['score']}，刷新优先分 {selected['urgency']}，运行任务 {selected['busy']}"
     return selected, reason
@@ -277,15 +278,126 @@ def threads(cfg, *, titles=False):
             (PRIME_PROMPT,) if titles else ())}
 
 
+def format_quota_row(row, cfg=None, width=8):
+    windows = []
+    for w in row['windows']:
+        reset = dt.datetime.fromtimestamp(w['resets_at']).astimezone().strftime('%m-%d %H:%M') if w['resets_at'] else '?'
+        windows.append(f"{w['duration_mins']} 分钟窗：剩余 {w['remaining']:g}%，刷新 {reset}")
+    return f"{display_account(row['account'], cfg):{width}} {row.get('plan') or '?':5} {'；'.join(windows)} [{row['reason']}]"
+
+
 def print_quota_rows(rows, file, cfg=None):
     width = max((len(display_account(r['account'], cfg)) for r in rows), default=8)
     width = max(width, 8)
     for row in rows:
-        windows = []
-        for w in row['windows']:
-            reset = dt.datetime.fromtimestamp(w['resets_at']).astimezone().strftime('%m-%d %H:%M') if w['resets_at'] else '?'
-            windows.append(f"{w['duration_mins']} 分钟窗：剩余 {w['remaining']:g}%，刷新 {reset}")
-        print(f"{display_account(row['account'], cfg):{width}} {row.get('plan') or '?':5} {'；'.join(windows)} [{row['reason']}]", file=file)
+        print(format_quota_row(row, cfg=cfg, width=width), file=file)
+
+
+_PICK_EOF = object()
+
+
+def _account_row_tags(row, *, current_account, suggested_account, active):
+    acct = row['account']
+    tags = []
+    if acct == current_account:
+        tags.append('当前')
+    if acct == suggested_account:
+        tags.append('建议换号' if current_account and acct != current_account else '推荐')
+    busy = sum(a.get('account') == acct for a in active.values())
+    if busy:
+        tags.append(f'运行中 {busy}')
+    return (' ' + ' '.join(f'[{t}]' for t in tags)) if tags else ''
+
+
+def pick_account(quotas, cfg, active, *, current_account=None, session_title='', use_fzf=False, status_view=False):
+    row_by_account = {r['account']: r for r in quotas}
+    eligible_accounts = [r['account'] for r in quotas if r.get('ok', True) and r.get('eligible')]
+    width = max((len(display_account(r['account'], cfg)) for r in quotas), default=8)
+    width = max(width, 8)
+    suggested_account = None
+    if current_account:
+        with contextlib.suppress(ValueError):
+            suggested_account = choose(quotas, cfg, active, exclude=current_account)[0]['account']
+    else:
+        with contextlib.suppress(ValueError):
+            suggested_account = choose(quotas, cfg, active)[0]['account']
+
+    if use_fzf and not status_view:
+        if not eligible_accounts:
+            print_quota_rows(quotas, sys.stderr, cfg)
+            print('暂无可用账号。', file=sys.stderr)
+            print('按回车返回会话列表', file=sys.stderr, flush=True)
+            return _PICK_EOF if not sys.stdin.readline() else None
+
+        candidates = []
+        for row in quotas:
+            label = format_quota_row(row, cfg=cfg, width=width) + _account_row_tags(
+                row, current_account=current_account, suggested_account=suggested_account, active=active)
+            clean_label = ''.join(c if c.isprintable() else ' ' for c in label)
+            candidates.append(f"{clean_label}\t{row['account']}")
+
+        title_short = ' '.join((session_title or '无标题').split())[:40]
+        cur_disp = display_account(current_account, cfg) or '未知'
+        header = (f'选择恢复账号（当前：{cur_disp}）｜ {title_short}\n'
+                  '↑↓ 选择   Enter 确认恢复   Esc 返回会话列表')
+        prompt = '选择账号 › '
+        while True:
+            result = subprocess.run([
+                'fzf', '--sync', '--layout=reverse', '--border=rounded', '--info=inline',
+                '--prompt=' + prompt, '--pointer=▸', '--no-sort', '--no-multi',
+                '--delimiter=\t', '--with-nth=1', "--preview=printf '%s\\n' {1}",
+                '--preview-window=down,3,wrap', '--header=' + header,
+            ], input='\n'.join(candidates), stdout=subprocess.PIPE, text=True,
+                env={**os.environ, 'FZF_DEFAULT_OPTS': '', 'SHELL': '/bin/sh'})
+            if result.returncode == 130:
+                return None
+            if result.returncode not in (0, 1):
+                raise ValueError(f'账号选择器退出，状态码 {result.returncode}')
+            selected = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ''
+            if not selected:
+                return None
+            acct = selected.rsplit('\t', 1)[1]
+            row = row_by_account[acct]
+            if row.get('ok', True) and row.get('eligible'):
+                return acct
+            prompt = f"{display_account(acct, cfg)} 不可用（{row.get('reason', '不可用')}），请重选 › "
+
+    for idx, row in enumerate(quotas, 1):
+        line = format_quota_row(row, cfg=cfg, width=width) + _account_row_tags(
+            row, current_account=current_account, suggested_account=suggested_account, active=active)
+        print(f'{idx}. {line}', file=sys.stderr)
+    if current_account:
+        if suggested_account:
+            print(f"建议换号：{display_account(current_account, cfg)} → {display_account(suggested_account, cfg)}", file=sys.stderr)
+        else:
+            print('暂无其他可用账号。', file=sys.stderr)
+    if not eligible_accounts:
+        print('暂无可用账号。按回车返回会话列表', file=sys.stderr, flush=True)
+        return _PICK_EOF if not sys.stdin.readline() else None
+
+    while True:
+        print('输入编号或账号名直接恢复，回车返回会话列表：', end='', file=sys.stderr, flush=True)
+        raw = sys.stdin.readline()
+        if not raw:
+            return _PICK_EOF
+        ans = raw.strip()
+        if not ans or ans == 'q':
+            return None
+        acct = None
+        if ans.isdigit() and 1 <= int(ans) <= len(quotas):
+            acct = quotas[int(ans) - 1]['account']
+        else:
+            resolved = resolve_account_name(ans, cfg)
+            if resolved in row_by_account:
+                acct = resolved
+        if not acct:
+            print(f'未知账号：{ans}；请输入 1-{len(quotas)} 或账号名。', file=sys.stderr)
+            continue
+        row = row_by_account[acct]
+        if not (row.get('ok', True) and row.get('eligible')):
+            print(f"{display_account(acct, cfg)} 当前不可用（{row.get('reason', '不可用')}），请重新选择。", file=sys.stderr)
+            continue
+        return acct
 
 
 def pick_session(rows, tracked, cfg, cwd, *, store, dry_run=False):
@@ -298,6 +410,11 @@ def pick_session(rows, tracked, cfg, cwd, *, store, dry_run=False):
     for name, account in cfg['accounts'].items():
         with contextlib.suppress(ValueError, OSError, KeyError, IndexError, TypeError):
             aliases[identity(account['home'])] = name
+
+    def current_session_account(sid):
+        row = rows[sid]
+        creator = aliases.get(fingerprint(row['creator_account_id'], row['creator_user_id']))
+        return tracked.get(sid, {}).get('account') or creator
 
     entries = []
     for row in sorted(rows.values(), key=lambda r: (r['cwd'] != cwd, -r['updated_at'], r['id'])):
@@ -314,7 +431,8 @@ def pick_session(rows, tracked, cfg, cwd, *, store, dry_run=False):
         entries.append('\t'.join(''.join(c if c.isprintable() else ' ' for c in field)
                                  for field in fields))
     size = os.get_terminal_size(sys.stdin.fileno())
-    if (not sys.stderr.isatty() or os.environ.get('TERM', 'dumb') == 'dumb'
+    if (shutil.which('fzf') is None or not sys.stderr.isatty()
+            or os.environ.get('TERM', 'dumb') == 'dumb'
             or size.columns < 36 or size.lines < 8):
         matches = entries
         page = 0
@@ -324,7 +442,7 @@ def pick_session(rows, tracked, cfg, cwd, *, store, dry_run=False):
             for index, line in enumerate(visible, 1):
                 updated, account, title, _, _ = line.split('\t')
                 print(f'{index}. {updated}  {account}  {title[:48]}', file=sys.stderr)
-            print('回车选第一条，或输入编号、/关键词、> 下一页、< 上一页、q 退出：',
+            print('回车选第一条，或输入编号（加 @ 选账号，如 1@ 或 1@acc2）、/关键词、> 下一页、< 上一页、q 退出：',
                   end='', file=sys.stderr, flush=True)
             raw = sys.stdin.readline()
             answer = raw.strip()
@@ -337,8 +455,34 @@ def pick_session(rows, tracked, cfg, cwd, *, store, dry_run=False):
             elif answer.startswith('/'):
                 matches = [line for line in entries if answer[1:].casefold() in line.casefold()]
                 page = 0
+            elif visible and '@' in answer:
+                idx_part, acct_part = answer.split('@', 1)
+                idx_part = idx_part.strip() or '1'
+                acct_part = acct_part.strip()
+                if idx_part not in map(str, range(1, len(visible) + 1)):
+                    print('无效编号，请重新输入。', file=sys.stderr)
+                    continue
+                sid = visible[int(idx_part) - 1].rsplit('\t', 1)[1]
+                if acct_part:
+                    resolved = resolve_account_name(acct_part, cfg)
+                    if resolved not in cfg['accounts']:
+                        print(f'未知账号：{acct_part}', file=sys.stderr)
+                        continue
+                    return 'resume', sid, resolved, None
+                account = current_session_account(sid)
+                print('正在查询账号状态…', file=sys.stderr, flush=True)
+                quotas = asyncio.run(query_all(cfg))
+                queried_at = time.monotonic()
+                with store.transaction() as data:
+                    active = dict(data['active'])
+                chosen = pick_account(quotas, cfg, active, current_account=account,
+                                      session_title=rows[sid].get('title', ''), use_fzf=False, status_view=False)
+                if chosen is _PICK_EOF:
+                    return None
+                if chosen:
+                    return 'resume', sid, chosen, (quotas, queried_at)
             elif visible and (not answer or answer in map(str, range(1, len(visible) + 1))):
-                return 'resume', visible[int(answer or '1') - 1].rsplit('\t', 1)[1]
+                return 'resume', visible[int(answer or '1') - 1].rsplit('\t', 1)[1], None, None
     candidates = []
     for line in entries:
         updated, account, title, folder, sid = line.split('\t')
@@ -351,12 +495,12 @@ def pick_session(rows, tracked, cfg, cwd, *, store, dry_run=False):
     command = [
         'fzf', '--sync', '--layout=reverse', '--border=rounded', '--info=inline',
         '--prompt=搜索会话 › ', '--pointer=▸', '--no-sort', '--no-multi', '--no-hscroll',
-        '--header=' + header, '--print-query', '--delimiter=\t', '--preview=' + preview,
+        '--print-query', '--delimiter=\t', '--preview=' + preview,
         '--preview-window=down,5,wrap' + (',hidden' if compact else ''),
         '--bind=tab:toggle-preview,left:page-up,right:page-down,<:page-up,>:page-down',
     ]
-    keys = 'ctrl-s' if dry_run else 'ctrl-s,ctrl-r,ctrl-y,ctrl-z'
-    actions = 'Ctrl-S 状态' if dry_run else 'Ctrl-S 状态  Ctrl-R 改名  Ctrl-Y 归档  Ctrl-Z 撤销'
+    keys = 'ctrl-a,ctrl-s' if dry_run else 'ctrl-a,ctrl-s,ctrl-r,ctrl-y,ctrl-z'
+    actions = 'Ctrl-A 选账号  Ctrl-S 状态' if dry_run else 'Ctrl-A 选账号  Ctrl-S 状态  Ctrl-R 改名  Ctrl-Y 归档  Ctrl-Z 撤销'
     command.extend(['--expect=' + keys, '--header=' + actions + '\n' + header])
     query_text = ''
     notice = ''
@@ -384,26 +528,23 @@ def pick_session(rows, tracked, cfg, cwd, *, store, dry_run=False):
             if not selected:
                 continue
             sid = selected.rsplit('\t', 1)[1]
-            if key not in ('ctrl-y', 'ctrl-r', 'ctrl-s'):
-                return 'resume', sid
-            row = rows[sid]
-            creator = aliases.get(fingerprint(row['creator_account_id'], row['creator_user_id']))
-            account = tracked.get(sid, {}).get('account') or creator
-            if key == 'ctrl-s':
+            if key not in ('ctrl-a', 'ctrl-y', 'ctrl-r', 'ctrl-s'):
+                return 'resume', sid, None, None
+            account = current_session_account(sid)
+            if key in ('ctrl-a', 'ctrl-s'):
                 print('正在查询账号状态…', file=sys.stderr, flush=True)
                 quotas = asyncio.run(query_all(cfg))
-                print_quota_rows(quotas, sys.stderr, cfg)
-                if account:
-                    with store.transaction() as data:
-                        active = dict(data['active'])
-                    try:
-                        target, _ = choose(quotas, cfg, active, exclude=account)
-                        print(f"建议换号：{display_account(account, cfg)} → {display_account(target['account'], cfg)}", file=sys.stderr)
-                    except ValueError:
-                        print('暂无其他可用账号。', file=sys.stderr)
-                print('按回车返回会话列表', file=sys.stderr, flush=True)
-                if not sys.stdin.readline():
+                queried_at = time.monotonic()
+                with store.transaction() as data:
+                    active = dict(data['active'])
+                chosen = pick_account(
+                    quotas, cfg, active, current_account=account,
+                    session_title=rows[sid].get('title', ''),
+                    use_fzf=(key == 'ctrl-a'), status_view=(key == 'ctrl-s'))
+                if chosen is _PICK_EOF:
                     return None
+                if chosen:
+                    return 'resume', sid, chosen, (quotas, queried_at)
                 continue
             home = cfg['accounts'].get(account, next(iter(cfg['accounts'].values())))['home']
             if key == 'ctrl-r':
@@ -421,6 +562,7 @@ def pick_session(rows, tracked, cfg, cwd, *, store, dry_run=False):
                 except (RuntimeError, OSError, TimeoutError) as exc:
                     notice = f'改名失败 {exc} › '
                     continue
+                rows[sid]['title'] = new_title
                 prefix = previous_label.rstrip()[:-len(previous_title)] if previous_title else previous_label.rstrip()
                 label = prefix + new_title
                 candidates[candidates.index(selected)] = f'{label:<{size.columns}}\t{new_title}\t{account_label}\t{folder}\t{sid}'
@@ -649,6 +791,7 @@ def main():
     old = {}
     dbthreads = {}
     held = []
+    prefetched_quotas = None
     if args.command in ('resume', 'switch'):
         picking = args.command == 'resume' and not args.session and not args.last
         dbthreads = threads(cfg, titles=True) if picking else threads(cfg)
@@ -658,8 +801,11 @@ def main():
             choice = pick_session(dbthreads, tracked, cfg, str(Path(args.cwd or os.getcwd()).resolve()), store=store, dry_run=args.dry_run)
             if choice is None:
                 return 0
-            args.command, sid = choice
-            print('已选择会话，正在查询账号额度…', file=sys.stderr, flush=True)
+            args.command, sid, chosen_account, prefetched_quotas = choice
+            if chosen_account:
+                args.account = chosen_account
+            if prefetched_quotas is None:
+                print('已选择会话，正在查询账号额度…', file=sys.stderr, flush=True)
         with store.transaction() as data:
             if args.last:
                 last_cwd = str(Path(args.cwd or os.getcwd()).resolve())
@@ -683,7 +829,10 @@ def main():
             acquire_session_lock(store, sid, held)
     elif args.session or args.last or args.exec_mode:
         raise ValueError('会话 ID、--last 和 --exec 仅适用于 resume/switch')
-    rows = asyncio.run(query_all(cfg))
+    if prefetched_quotas is not None and time.monotonic() - prefetched_quotas[1] <= 30:
+        rows = prefetched_quotas[0]
+    else:
+        rows = asyncio.run(query_all(cfg))
     if args.command == 'status':
         with store.transaction() as data:
             active = dict(data['active'])
